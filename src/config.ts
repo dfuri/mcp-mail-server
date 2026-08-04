@@ -123,6 +123,15 @@ export const EMAIL_CONFIG = {
     emailAddress: getOptionalEnvVar('EMAIL_ADDRESS', getRequiredEnvVar('EMAIL_USER')),
   },
 
+  FEATURES: {
+    enableDelete: getOptionalBooleanEnvVar('ENABLE_DELETE', false),
+    enableSend: getOptionalBooleanEnvVar('ENABLE_SEND', false),
+  },
+
+  STORAGE: {
+    mailDataDir: getRequiredEnvVar('MCP_MAIL_DATA'),
+  },
+
   FILES: {
     allowedRoots: getAllowedRoots(),
     maxAttachmentBytes: getOptionalPositiveIntegerEnvVar(

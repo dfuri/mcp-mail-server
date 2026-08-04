@@ -1,7 +1,7 @@
 import Imap from 'imap';
 import { EventEmitter } from 'events';
 import { simpleParser } from 'mailparser';
-import { extractEmailsFromAddressField } from './mail-utils';
+import { computeAddressHash, extractEmailsFromAddressField } from './mail-utils';
 
 export interface IMAPConfig {
   host: string;
@@ -49,9 +49,11 @@ export interface EmailMessage {
   text?: string;
   html?: string;
   attachments?: AttachmentMeta[];
+  addressHash?: Record<string, string>;
   messageId?: string;
   inReplyTo?: string;
   references?: string[];
+  processed?: boolean;
 }
 
 export interface MailboxInfo {
@@ -470,6 +472,16 @@ export class IMAPClient extends EventEmitter {
           return;
         }
 
+        const buildAddressHash = (fromField: unknown): Record<string, string> | undefined => {
+          const addresses = extractEmailsFromAddressField(fromField);
+          if (addresses.length === 0) return undefined;
+          const hash: Record<string, string> = {};
+          for (const addr of addresses) {
+            hash[addr] = computeAddressHash(addr);
+          }
+          return hash;
+        };
+
         // 解析所有待处理的消息
         for (const [seqno, data] of pendingMessages) {
           try {
@@ -483,6 +495,7 @@ export class IMAPClient extends EventEmitter {
                 cc: data.headers['cc'] || undefined,
                 bcc: data.headers['bcc'] || undefined,
                 text: `[Message body omitted because it exceeds the configured limit of ${this.config.maxMessageBytes ?? 25 * 1024 * 1024} bytes]`,
+                addressHash: buildAddressHash(data.headers['from']),
               } as EmailMessage);
               continue;
             }
@@ -506,10 +519,12 @@ export class IMAPClient extends EventEmitter {
               }),
             );
 
+            const fromAddress = extractEmailAddress(parsedMail.from);
+
             messages.push({
               ...data.message,
               subject: parsedMail.subject || 'No Subject',
-              from: extractEmailAddress(parsedMail.from),
+              from: fromAddress,
               replyTo: extractEmailAddress(parsedMail.replyTo) || undefined,
               to: extractEmailAddress(parsedMail.to),
               cc: extractEmailAddress(parsedMail.cc) || undefined,
@@ -517,6 +532,7 @@ export class IMAPClient extends EventEmitter {
               text: parsedMail.text,
               html: typeof parsedMail.html === 'string' ? parsedMail.html : undefined,
               attachments: attachmentsMeta.length > 0 ? attachmentsMeta : undefined,
+              addressHash: buildAddressHash(parsedMail.from),
               messageId: parsedMail.messageId || undefined,
               inReplyTo: parsedMail.inReplyTo || undefined,
               references: Array.isArray(parsedMail.references)
@@ -537,6 +553,7 @@ export class IMAPClient extends EventEmitter {
               cc: data.headers['cc'] || undefined,
               bcc: data.headers['bcc'] || undefined,
               text: data.rawBuffer.toString('utf8').trim(),
+              addressHash: buildAddressHash(data.headers['from']),
             } as EmailMessage);
           }
         }
@@ -1185,6 +1202,18 @@ export class IMAPClient extends EventEmitter {
 
   getCurrentUsername(): string | null {
     return this.config?.username || null;
+  }
+
+  async addBox(boxName: string): Promise<void> {
+    if (!this.imap) {
+      throw new Error('Not connected to IMAP server');
+    }
+    return this.runOperation<void>(`CREATE ${boxName}`, (imap, resolve, reject) => {
+      imap.addBox(boxName, (error) => {
+        if (error) reject(new Error(`Failed to create mailbox: ${error.message}`));
+        else resolve();
+      });
+    });
   }
 
   // 保存邮件到指定文件夹（用于已发送邮件）

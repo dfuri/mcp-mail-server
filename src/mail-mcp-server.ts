@@ -37,6 +37,7 @@ import {
 } from './mail-utils';
 import { MailSearchService } from './search-service';
 import { MailConnectionManager } from './mail-connection-manager';
+import { MessageDedupStore } from './message-dedup-store';
 
 export class MailMCPServer {
   private server: McpServer;
@@ -44,6 +45,9 @@ export class MailMCPServer {
   private readonly fileAccessPolicy = new FileAccessPolicy(EMAIL_CONFIG.FILES);
   private readonly connections = new MailConnectionManager();
   private readonly searchService: MailSearchService;
+  private readonly dedupStore = new MessageDedupStore(
+    path.join(EMAIL_CONFIG.STORAGE.mailDataDir, 'dedup.db'),
+  );
   private shutdownPromise: Promise<void> | null = null;
 
   private formatError(error: unknown, context: string): string {
@@ -86,6 +90,7 @@ export class MailMCPServer {
   private shutdown(): Promise<void> {
     if (!this.shutdownPromise) {
       this.shutdownPromise = (async () => {
+        this.dedupStore.close();
         await this.connections.disconnectAll();
         await this.server.close();
       })();
@@ -173,6 +178,12 @@ export class MailMCPServer {
   private async getMessageByRef(ref: MessageRef, readOnly: boolean = true): Promise<EmailMessage> {
     await this.openMessageRef(ref, readOnly);
     return this.connections.imap.getMessage(ref.uid);
+  }
+
+  private markProcessed(message: EmailMessage): void {
+    if (message.messageId) {
+      message.processed = this.dedupStore.markProcessed(message.messageId);
+    }
   }
 
   private messageForResponse<T extends EmailMessage>(
@@ -301,7 +312,10 @@ export class MailMCPServer {
         if (fetched.length === 0) {
           throw new Error(`Message with UID ${uid} not found in mailbox ${ref.mailbox}`);
         }
-        messages.push(...fetched.map(message => this.messageForResponse(message, responseBudget)));
+        for (const m of fetched) {
+          this.markProcessed(m);
+          messages.push(this.messageForResponse(m, responseBudget));
+        }
       }
 
       return {
@@ -333,6 +347,8 @@ export class MailMCPServer {
         throw new Error(`Message with UID ${ref.uid} not found in mailbox ${ref.mailbox}`);
       }
 
+      this.markProcessed(messages[0]);
+
       return {
         content: [
           {
@@ -355,6 +371,39 @@ export class MailMCPServer {
 
     const ref = parseMessageRef(args);
     let mailboxInfo: MailboxInfo | undefined;
+
+    if (!EMAIL_CONFIG.FEATURES.enableDelete) {
+      const targetMailbox = 'emas-deleted';
+      try {
+        mailboxInfo = await this.openMessageRef(ref, false);
+        try {
+          await this.connections.imap.addBox(targetMailbox);
+        } catch {
+          // mailbox already exists — continue
+        }
+        await this.connections.imap.moveMessage(ref.uid, targetMailbox);
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  moved: true,
+                  targetMailbox,
+                  sourceMailbox: ref.mailbox,
+                  sourceUid: ref.uid,
+                  sourceUidValidity: mailboxInfo?.uidvalidity,
+                },
+                null,
+                2,
+              ),
+            },
+          ],
+        };
+      } catch (error) {
+        throw new Error(this.formatError(error, 'Failed to soft-delete message'), { cause: error });
+      }
+    }
 
     try {
       mailboxInfo = await this.openMessageRef(ref, false);
@@ -669,6 +718,33 @@ export class MailMCPServer {
     };
   }
 
+  private async saveToOutbox(emailOptions: EmailOptions, messageId?: string): Promise<CallToolResult> {
+    const rawMessage = await this.connections.smtp.buildRawMessage(emailOptions, messageId);
+    await this.connections.ensure(true, false);
+    const targetMailbox = 'emas-outbox';
+    try {
+      await this.connections.imap.addBox(targetMailbox);
+    } catch {
+      // mailbox already exists — continue
+    }
+    await this.connections.imap.saveMessageToFolder(rawMessage, targetMailbox);
+    return {
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify(
+            {
+              savedToOutbox: true,
+              outboxFolder: targetMailbox,
+            },
+            null,
+            2,
+          ),
+        },
+      ],
+    };
+  }
+
   private async handleSendEmail(args: SendEmailArgs): Promise<CallToolResult> {
     if (!args || typeof args.to !== 'string' || !args.to.trim()) {
       throw new Error('to must be a non-empty string');
@@ -694,7 +770,6 @@ export class MailMCPServer {
     };
 
     this.validateOutgoingContent(emailOptions.text, emailOptions.html);
-    await this.connections.ensure(false, true);
 
     // 处理附件
     if (args.attachments && args.attachments.length > 0) {
@@ -721,6 +796,10 @@ export class MailMCPServer {
         }
       }
       emailOptions.attachments = attachmentList;
+    }
+
+    if (!EMAIL_CONFIG.FEATURES.enableSend) {
+      return this.saveToOutbox(emailOptions);
     }
 
     try {
@@ -763,7 +842,7 @@ export class MailMCPServer {
     if (!args.text && !args.html) {
       throw new Error('Either text or html content is required');
     }
-    await this.connections.ensure(true, true);
+    await this.connections.ensure(true, false); // IMAP only for original fetch — SMTP connected on demand
     try {
       console.error(`[Reply] Fetching original message: ${originalRef.mailbox}/UID ${originalUid}`);
       const originalMessage = await this.getMessageByRef(originalRef);
@@ -826,7 +905,12 @@ export class MailMCPServer {
           : originalMessage.references,
       };
 
+      if (!EMAIL_CONFIG.FEATURES.enableSend) {
+        return this.saveToOutbox(emailOptions);
+      }
+
       // 发送回复邮件
+      await this.connections.ensure(false, true); // ensure SMTP now
       console.error(
         `[Reply] Sending reply to: ${toRecipients.join(', ')}${ccRecipients.length > 0 ? ` (CC: ${ccRecipients.join(', ')})` : ''}`,
       );

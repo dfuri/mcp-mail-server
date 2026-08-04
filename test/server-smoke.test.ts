@@ -93,6 +93,7 @@ test('stdio server initializes and exposes mailbox-scoped message tools', async 
       EMAIL_USER: 'smoke@example.com',
       EMAIL_PASS: 'not-used',
       MAIL_ALLOWED_ROOTS: '/tmp',
+      MCP_MAIL_DATA: '/tmp',
     },
     stderr: 'pipe',
   });
@@ -215,6 +216,7 @@ test('stdio EOF performs graceful connection cleanup without leaving the process
         SMTP_SECURE: 'true',
         EMAIL_USER: 'smoke@example.com',
         EMAIL_PASS: 'not-used',
+        MCP_MAIL_DATA: '/tmp',
       },
       stdio: ['pipe', 'ignore', 'pipe'],
     },

@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import type { EmailSignature } from './mail-types';
 
 export interface MailContent {
@@ -163,6 +164,10 @@ export function ensureHtmlAlternative(content: MailContent): MailContent {
     text: content.text,
     html: content.html ?? (content.text !== undefined ? textToHtml(content.text) : undefined),
   };
+}
+
+export function computeAddressHash(emailAddress: string): string {
+  return crypto.createHash('sha256').update(emailAddress.trim().toLowerCase()).digest('hex');
 }
 
 export function htmlToPlainText(html: string): string {

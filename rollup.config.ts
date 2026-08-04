@@ -6,7 +6,7 @@ import type { Plugin, RollupOptions } from 'rollup';
 import ts from 'typescript';
 
 const NODE_BUILTINS = new Set([...builtinModules, ...builtinModules.map(name => `node:${name}`)]);
-const RUNTIME_PACKAGES = ['@modelcontextprotocol/sdk', 'imap', 'mailparser', 'nodemailer', 'zod'];
+const RUNTIME_PACKAGES = ['@modelcontextprotocol/sdk', 'better-sqlite3', 'imap', 'mailparser', 'nodemailer', 'zod'];
 
 function isRuntimePackage(id: string): boolean {
   return RUNTIME_PACKAGES.some(

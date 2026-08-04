@@ -33,6 +33,7 @@ import {
   appendQuotedOriginal,
   appendSignature,
   buildReplyRecipients,
+  computeAddressHash,
   ensureHtmlAlternative,
   extractEmailsFromAddressField,
 } from '../src/mail-utils';
@@ -41,6 +42,7 @@ import { isPathInsideRoot } from '../src/path-policy';
 import { MailSearchService as TypedMailSearchService } from '../src/search-service';
 import { SMTPClient as TypedSMTPClient } from '../src/smtp-client';
 import { MAIL_TOOLS } from '../src/tool-definitions';
+import { MessageDedupStore } from '../src/message-dedup-store';
 
 // These tests deliberately replace private transport state and inject partial
 // protocol doubles. Keep that white-box boundary explicit instead of weakening
@@ -63,6 +65,7 @@ function loadMailRuntime(): Promise<any> {
       SMTP_SECURE: 'true',
       EMAIL_USER: 'test@example.com',
       EMAIL_PASS: 'not-used',
+      MCP_MAIL_DATA: '/tmp',
     };
     const previous = new Map(Object.keys(env).map(name => [name, process.env[name]]));
     Object.assign(process.env, env);
@@ -88,6 +91,7 @@ test('mail configuration rejects plaintext IMAP and requires TLS for SMTP submis
     SMTP_PORT: '587',
     EMAIL_USER: 'sender@example.com',
     EMAIL_PASS: 'not-used',
+    MCP_MAIL_DATA: '/tmp',
   };
   const importConfig =
     'import("./src/config").then(({EMAIL_CONFIG}) => process.stdout.write(JSON.stringify(EMAIL_CONFIG.SMTP)))';
@@ -1640,7 +1644,43 @@ test('MailMCPServer reports attachment files saved before a later write failure'
   await server.server.close();
 });
 
+test('MailMCPServer soft-deletes when ENABLE_DELETE is not set', async () => {
+  const [, { MailMCPServer }] = await loadMailRuntime();
+  const server = new MailMCPServer({ registerProcessHandlers: false });
+  server.connections = {
+    ensure: async () => {},
+    imap: {
+      async openBox() {
+        return { uidvalidity: 7 };
+      },
+      async addBox() {},
+      async moveMessage(uid, targetMailbox) {
+        assert.equal(uid, 42);
+        assert.equal(targetMailbox, 'emas-deleted');
+        return { destinationUid: 99 };
+      },
+    },
+  };
+
+  const response = await server.handleDeleteMessage({
+    mailbox: 'INBOX',
+    uid: 42,
+    uidValidity: 7,
+  });
+  const result = JSON.parse(response.content[0].text);
+  assert.equal(response.isError, undefined);
+  assert.equal(result.moved, true);
+  assert.equal(result.targetMailbox, 'emas-deleted');
+  assert.equal(result.sourceUid, 42);
+  await server.server.close();
+});
+
 test('MailMCPServer exposes an ambiguous permanent deletion as a structured error', async () => {
+  // Patch the already-loaded config to enable permanent deletion.
+  const [{ EMAIL_CONFIG }] = await Promise.all([import('../src/config')]);
+  const originalEnableDelete = EMAIL_CONFIG.FEATURES.enableDelete;
+  (EMAIL_CONFIG.FEATURES as any).enableDelete = true;
+
   const [, { MailMCPServer }] = await loadMailRuntime();
   const server = new MailMCPServer({ registerProcessHandlers: false });
   server.connections = {
@@ -1675,6 +1715,7 @@ test('MailMCPServer exposes an ambiguous permanent deletion as a structured erro
   assert.equal(result.sourceState, 'unknown');
   assert.match(result.note, /Refresh the mailbox reference/);
   await server.server.close();
+  (EMAIL_CONFIG.FEATURES as any).enableDelete = originalEnableDelete;
 });
 
 test('reply-all preserves Reply-To, To, and CC recipients while excluding the account', () => {
@@ -2432,4 +2473,240 @@ test('MailSearchService determines reply state from thread headers without subje
   assert.equal(result.unknownCount, 1);
   assert.equal(result.messages[0].uid, 1);
   assert.equal(result.unknownMessages[0].uid, 3);
+});
+
+test('computeAddressHash produces deterministic SHA-256 hex strings', () => {
+  const hash = computeAddressHash('test@example.com');
+  assert.equal(typeof hash, 'string');
+  assert.match(hash, /^[a-f0-9]{64}$/);
+
+  assert.equal(computeAddressHash('test@example.com'), computeAddressHash('TEST@EXAMPLE.COM'));
+  assert.equal(computeAddressHash('test@example.com'), computeAddressHash('  test@example.com  '));
+  assert.notEqual(
+    computeAddressHash('alice@example.com'),
+    computeAddressHash('bob@example.com'),
+  );
+});
+
+test('computeAddressHash supports UTF-8 addresses', () => {
+  const hash = computeAddressHash('müller@example.com');
+  assert.equal(typeof hash, 'string');
+  assert.match(hash, /^[a-f0-9]{64}$/);
+  assert.equal(
+    computeAddressHash('MÜLLER@example.com'),
+    computeAddressHash('müller@example.com'),
+  );
+});
+
+test('config FEATURES section defaults to false for both flags', () => {
+  const baseEnv = {
+    ...process.env,
+    IMAP_HOST: 'imap.example.com',
+    IMAP_PORT: '993',
+    IMAP_SECURE: 'true',
+    SMTP_HOST: 'smtp.example.com',
+    SMTP_PORT: '465',
+    SMTP_SECURE: 'true',
+    EMAIL_USER: 'sender@example.com',
+    EMAIL_PASS: 'not-used',
+    MCP_MAIL_DATA: '/tmp',
+  };
+  const importConfig =
+    'import("./src/config").then(({EMAIL_CONFIG}) => process.stdout.write(JSON.stringify(EMAIL_CONFIG.FEATURES)))';
+  const importConfigArgs = ['--import', 'tsx', '--input-type=module', '-e', importConfig];
+
+  const result = spawnSync(process.execPath, importConfigArgs, {
+    cwd: process.cwd(),
+    env: { ...baseEnv },
+    encoding: 'utf8',
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const features = JSON.parse(result.stdout);
+  assert.equal(features.enableDelete, false);
+  assert.equal(features.enableSend, false);
+});
+
+test('config FEATURES section respects ENABLE_DELETE and ENABLE_SEND env vars', () => {
+  const baseEnv = {
+    ...process.env,
+    IMAP_HOST: 'imap.example.com',
+    IMAP_PORT: '993',
+    IMAP_SECURE: 'true',
+    SMTP_HOST: 'smtp.example.com',
+    SMTP_PORT: '465',
+    SMTP_SECURE: 'true',
+    EMAIL_USER: 'sender@example.com',
+    EMAIL_PASS: 'not-used',
+    MCP_MAIL_DATA: '/tmp',
+  };
+  const importConfig =
+    'import("./src/config").then(({EMAIL_CONFIG}) => process.stdout.write(JSON.stringify(EMAIL_CONFIG.FEATURES)))';
+  const importConfigArgs = ['--import', 'tsx', '--input-type=module', '-e', importConfig];
+
+  const result = spawnSync(process.execPath, importConfigArgs, {
+    cwd: process.cwd(),
+    env: { ...baseEnv, ENABLE_DELETE: 'true', ENABLE_SEND: 'true' },
+    encoding: 'utf8',
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const features = JSON.parse(result.stdout);
+  assert.equal(features.enableDelete, true);
+  assert.equal(features.enableSend, true);
+});
+
+test('Z: MessageDedupStore can be created with :memory:', () => {
+  const store = new MessageDedupStore(':memory:');
+  assert.ok(store);
+  store.close();
+});
+
+test('Z: message without messageId has no processed field', async () => {
+  const [, { MailMCPServer }] = await loadMailRuntime();
+  const server = new MailMCPServer({ registerProcessHandlers: false });
+  (server as any).dedupStore = { markProcessed: () => false, close: () => {} };
+  server.connections = {
+    ensure: async () => {},
+    imap: {
+      async openBox() { return { uidvalidity: 7 }; },
+      async fetchMessages() {
+        return [{
+          uid: 1, sourceMailbox: 'INBOX', uidValidity: 7,
+          flags: [], date: '2024-01-01T00:00:00Z', size: 100,
+          subject: 'test', from: 'a@a', to: 'b@b',
+        }];
+      },
+    },
+  };
+  const response = await server.handleGetMessage({ mailbox: 'INBOX', uid: 1, uidValidity: 7 });
+  const msg = JSON.parse(response.content[0].text);
+  assert.equal(msg.processed, undefined);
+  await server.server.close();
+});
+
+test('O: first handleGetMessage returns processed: false', async () => {
+  const [, { MailMCPServer }] = await loadMailRuntime();
+  const server = new MailMCPServer({ registerProcessHandlers: false });
+  (server as any).dedupStore = { markProcessed: () => false, close: () => {} };
+  server.connections = {
+    ensure: async () => {},
+    imap: {
+      async openBox() { return { uidvalidity: 7 }; },
+      async fetchMessages() {
+        return [{
+          uid: 1, sourceMailbox: 'INBOX', uidValidity: 7,
+          flags: [], date: '2024-01-01T00:00:00Z', size: 100,
+          subject: 'test', from: 'a@a', to: 'b@b',
+          messageId: '<msg@a>',
+        }];
+      },
+    },
+  };
+  const response = await server.handleGetMessage({ mailbox: 'INBOX', uid: 1, uidValidity: 7 });
+  const msg = JSON.parse(response.content[0].text);
+  assert.equal(msg.processed, false);
+  await server.server.close();
+});
+
+test('O: second handleGetMessage returns processed: true', async () => {
+  const [, { MailMCPServer }] = await loadMailRuntime();
+  const server = new MailMCPServer({ registerProcessHandlers: false });
+  let callCount = 0;
+  (server as any).dedupStore = {
+    markProcessed: () => { callCount++; return callCount > 1; },
+    close: () => {},
+  };
+  server.connections = {
+    ensure: async () => {},
+    imap: {
+      async openBox() { return { uidvalidity: 7 }; },
+      async fetchMessages() {
+        return [{
+          uid: 1, sourceMailbox: 'INBOX', uidValidity: 7,
+          flags: [], date: '2024-01-01T00:00:00Z', size: 100,
+          subject: 'test', from: 'a@a', to: 'b@b',
+          messageId: '<msg@a>',
+        }];
+      },
+    },
+  };
+  await server.handleGetMessage({ mailbox: 'INBOX', uid: 1, uidValidity: 7 });
+  const response = await server.handleGetMessage({ mailbox: 'INBOX', uid: 1, uidValidity: 7 });
+  const msg = JSON.parse(response.content[0].text);
+  assert.equal(msg.processed, true);
+  await server.server.close();
+});
+
+test('M: handleGetMessages returns correct processed flags', async () => {
+  const [, { MailMCPServer }] = await loadMailRuntime();
+  const server = new MailMCPServer({ registerProcessHandlers: false });
+  const seen = new Set<string>();
+  (server as any).dedupStore = {
+    markProcessed: (id: string) => {
+      if (seen.has(id)) return true;
+      seen.add(id);
+      return false;
+    },
+    close: () => {},
+  };
+  server.connections = {
+    ensure: async () => {},
+    imap: {
+      async openBox() { return { uidvalidity: 7 }; },
+      async assertUIDsExist() {},
+      async fetchMessages(uid: number[]) {
+        const byUid: Record<number, any> = {
+          1: { uid: 1, sourceMailbox: 'INBOX', uidValidity: 7, flags: [], date: '2024-01-01T00:00:00Z', size: 100, subject: 'a', from: 'a@a', to: 'b@b', messageId: '<first@a>' },
+          2: { uid: 2, sourceMailbox: 'INBOX', uidValidity: 7, flags: [], date: '2024-01-01T00:00:00Z', size: 100, subject: 'b', from: 'a@a', to: 'b@b' },
+          3: { uid: 3, sourceMailbox: 'INBOX', uidValidity: 7, flags: [], date: '2024-01-01T00:00:00Z', size: 100, subject: 'c', from: 'a@a', to: 'b@b', messageId: '<second@a>' },
+        };
+        return uid.map(u => byUid[u]).filter(Boolean);
+      },
+    },
+  };
+  await server.handleGetMessages({ mailbox: 'INBOX', uids: [1, 2, 3], uidValidity: 7 });
+  const response = await server.handleGetMessages({ mailbox: 'INBOX', uids: [1, 2, 3], uidValidity: 7 });
+  const messages = JSON.parse(response.content[0].text);
+  assert.equal(messages.length, 3);
+  assert.equal(messages[0].processed, true, 'first msg known from first batch');
+  assert.equal(messages[1].processed, undefined, 'second msg no messageId');
+  assert.equal(messages[2].processed, true, 'third msg also known from first batch');
+  await server.server.close();
+});
+
+test('O: first markProcessed call returns false', () => {
+  const store = new MessageDedupStore(':memory:');
+  const result = store.markProcessed('<test-msg@example.com>');
+  assert.equal(result, false);
+  store.close();
+});
+
+test('O: second markProcessed call with same messageId returns true', () => {
+  const store = new MessageDedupStore(':memory:');
+  store.markProcessed('<test-msg@example.com>');
+  const result = store.markProcessed('<test-msg@example.com>');
+  assert.equal(result, true);
+  store.close();
+});
+
+test('M: multiple distinct messageIds return correct values', () => {
+  const store = new MessageDedupStore(':memory:');
+  assert.equal(store.markProcessed('<a@a>'), false);
+  assert.equal(store.markProcessed('<b@b>'), false);
+  assert.equal(store.markProcessed('<a@a>'), true);
+  assert.equal(store.markProcessed('<c@c>'), false);
+  assert.equal(store.markProcessed('<b@b>'), true);
+  store.close();
+});
+
+test('B: empty string messageId is accepted', () => {
+  const store = new MessageDedupStore(':memory:');
+  assert.equal(store.markProcessed(''), false);
+  assert.equal(store.markProcessed(''), true);
+  store.close();
+});
+
+test('E: close does not throw', () => {
+  const store = new MessageDedupStore(':memory:');
+  store.close();
+  assert.ok(true);
 });

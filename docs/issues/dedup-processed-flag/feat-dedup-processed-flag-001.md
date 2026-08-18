@@ -26,16 +26,15 @@ CREATE TABLE IF NOT EXISTS processed_messages (
 ```
 
 ## Acceptance criteria
-
-- [ ] `better-sqlite3` added to `package.json` dependencies, `@types/better-sqlite3` to devDependencies
-- [ ] `src/config.ts` exports `MCP_MAIL_DATA` as a required env var (falls through `getRequiredEnvVar`)
-- [ ] `src/message-dedup-store.ts` exports `MessageDedupStore` class
-- [ ] `MessageDedupStore` opens/creates SQLite DB at `path.join(MCP_MAIL_DATA, 'dedup.db')` with WAL journal mode
-- [ ] `MessageDedupStore` creates the `processed_messages` table on init if not present
-- [ ] `markProcessed()` returns `false` on first call with a new `messageId`
-- [ ] `markProcessed()` returns `true` on subsequent calls with the same `messageId`
-- [ ] `close()` closes the database connection gracefully
-- [ ] Unit tests cover all return-value cases and the no-messageId skip case
+- [x] `better-sqlite3` added to `package.json` dependencies, `@types/better-sqlite3` to devDependencies
+- [x] `src/config.ts` exports `MCP_MAIL_DATA` as a required env var (falls through `getRequiredEnvVar`)
+- [x] `src/message-dedup-store.ts` exports `MessageDedupStore` class
+- [x] `MessageDedupStore` opens/creates SQLite DB at `path.join(MCP_MAIL_DATA, 'dedup.db')` with WAL journal mode
+- [x] `MessageDedupStore` creates the `processed_messages` table on init if not present
+- [x] `markProcessed()` returns `false` on first call with a new `messageId`
+- [x] `markProcessed()` returns `true` on subsequent calls with the same `messageId`
+- [x] `close()` closes the database connection gracefully
+- [x] Unit tests cover all return-value cases and the no-messageId skip case
 
 ## Blocked by
 

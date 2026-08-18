@@ -14,16 +14,15 @@ When a message is retrieved:
 - No `messageId` → `processed` field is absent from the response
 
 ## Acceptance criteria
-
-- [ ] `processed?: boolean` added to `EmailMessage` interface in `src/imap-client.ts`
-- [ ] `MailMCPServer` creates `MessageDedupStore` in constructor using `MCP_MAIL_DATA`
-- [ ] `MailMCPServer.shutdown()` calls `dedupStore.close()`
-- [ ] `handleGetMessage` calls `markProcessed` after fetching and sets `processed` on the message
-- [ ] `handleGetMessages` calls `markProcessed` for each message after fetching and sets `processed` per message
-- [ ] `processed` is included in the serialized JSON response
-- [ ] Messages without `messageId` do NOT get a `processed` field
-- [ ] Handler tests verify `processed` flag behavior for `handleGetMessage` (single + repeat call)
-- [ ] Handler tests verify `processed` flag behavior for `handleGetMessages` (mixed known/unknown messageIds)
+- [x] `processed?: boolean` added to `EmailMessage` interface in `src/imap-client.ts`
+- [x] `MailMCPServer` creates `MessageDedupStore` in constructor using `MCP_MAIL_DATA`
+- [x] `MailMCPServer.shutdown()` calls `dedupStore.close()`
+- [x] `handleGetMessage` calls `markProcessed` after fetching and sets `processed` on the message
+- [x] `handleGetMessages` calls `markProcessed` for each message after fetching and sets `processed` per message
+- [x] `processed` is included in the serialized JSON response
+- [x] Messages without `messageId` do NOT get a `processed` field
+- [x] Handler tests verify `processed` flag behavior for `handleGetMessage` (single + repeat call)
+- [x] Handler tests verify `processed` flag behavior for `handleGetMessages` (mixed known/unknown messageIds)
 
 ## Blocked by
 
